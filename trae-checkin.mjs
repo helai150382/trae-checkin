@@ -41,6 +41,7 @@ const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const STORE_DIR = join(homedir(), '.trae-checkin');
 const CRED_PATH = join(STORE_DIR, 'credentials.json');
 const EMAIL_CFG_PATH = join(STORE_DIR, 'email.json');
+const STREAK_PATH = join(STORE_DIR, 'streak.json');
 const LOG_DIR = join(STORE_DIR, 'logs');
 
 // ---------- 工具 ----------
@@ -330,9 +331,19 @@ if (process.env.TRAECHECKIN_DEBUG === '1') {
 
 // status 接口不含总积分/连续签到天数，需查权益接口：
 // 总积分 = usage_summary.total_amount - consumed_amount（剩余额度）
-// 连续签到 = 「每日签到」积分包的发放日期从今天往回数的连续天数
+// 连续签到：Trae 权益接口只返回最近 ~32 天的签到历史，更早的包会被自动清除。
+// 方案：API 算 streak 用作下限，本地累计用作延续——每天签到后本地 +1，
+// API 能看到最近几天就校准；断签后由 distinct 日期集缺口自动重置。
 function dateKey(d) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function loadStreak() {
+  if (!existsSync(STREAK_PATH)) return null;
+  try { return JSON.parse(readFileSync(STREAK_PATH, 'utf8')); } catch { return null; }
+}
+function saveStreak(s) {
+  writeFileSync(STREAK_PATH, JSON.stringify(s, null, 2), { mode: 0o600 });
 }
 
 async function fetchCredits(cred, uid, checkedInToday) {
@@ -347,22 +358,69 @@ async function fetchCredits(cred, uid, checkedInToday) {
     const ts = Number(p.entitlement_base_info?.start_time);
     if (ts > 0) daySet.add(dateKey(new Date(ts * 1000)));
   }
-  // 今天刚签的包可能延迟入账，已签则手动补上今天
   if (checkedInToday) daySet.add(dateKey(new Date()));
+  let apiStreak = 0;
   const cursor = new Date();
   if (!daySet.has(dateKey(cursor))) cursor.setDate(cursor.getDate() - 1);
-  let streak = 0;
-  while (daySet.has(dateKey(cursor))) { streak++; cursor.setDate(cursor.getDate() - 1); }
+  while (daySet.has(dateKey(cursor))) { apiStreak++; cursor.setDate(cursor.getDate() - 1); }
   return {
     totalCredits: Number.isFinite(total) && Number.isFinite(consumed) ? Math.round(total - consumed) : null,
-    streakDays: streak,
+    apiStreak,
+    daySet,
   };
+}
+
+// 结合 API distinct 日期集 + 本地累计得出真实 streak
+// 规则：
+//   1. 若 API 的 distinct 日期能"看到"最近连续 K 天，则本地累计 >= K 视为可信
+//   2. 若 API 显示最近有断签（distinct 日期集中今日往回数 K 天内有缺口）→ 本地重置为 apiStreak
+//   3. 今日已签 → 本地累计 +1（不超过 API 能"看到"的上限 + 1，因为今天可能延迟入账）
+function calibrateStreak(creditsData, checkedInToday) {
+  if (!creditsData) return null;
+  const { apiStreak, daySet } = creditsData;
+  const todayKey = dateKey(new Date());
+  const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayKey = dateKey(yesterday);
+
+  // 从 API 验证最近 5 天有没有断签
+  let recentOk = true;
+  const checkCursor = new Date();
+  if (!daySet.has(todayKey) && !checkedInToday) checkCursor.setDate(checkCursor.getDate() - 1);
+  for (let i = 0; i < 5; i++) {
+    if (!daySet.has(dateKey(checkCursor))) { recentOk = false; break; }
+    checkCursor.setDate(checkCursor.getDate() - 1);
+  }
+
+  const local = loadStreak() || { lastDate: null, localStreak: 0 };
+  let localStreak = local.localStreak || 0;
+
+  if (!recentOk) {
+    // API 显示最近有断签 → 本地重置为 API 推算值
+    localStreak = apiStreak;
+  } else {
+    // API 最近连续 → 本地累计可信，做增量
+    if (checkedInToday) {
+      // 今天已签：如果本地 lastDate 是昨天 → +1；如果是今天 → 不变（重复跑）；如果更早 → 重置为 1（断签）
+      if (local.lastDate === yesterdayKey) localStreak = localStreak + 1;
+      else if (local.lastDate !== todayKey) localStreak = Math.max(apiStreak, 1);
+    } else if (local.lastDate === todayKey) {
+      localStreak = localStreak; // 今日已记录过，不变
+    } else {
+      localStreak = Math.max(localStreak, apiStreak);
+    }
+    // 下限：至少是 apiStreak（API 截断时 apiStreak 会 < 真实值）
+    localStreak = Math.max(localStreak, apiStreak);
+  }
+
+  saveStreak({ lastDate: checkedInToday ? todayKey : (local.lastDate || null), localStreak });
+  return { totalCredits: creditsData.totalCredits, streakDays: localStreak };
 }
 
 async function enrichStatus(cred, status) {
   if (!status || status.code !== 0) return status;
   const c = await fetchCredits(cred, cred.uid, status.checkedIn);
-  if (c) { status.totalCredits = c.totalCredits; status.streakDays = c.streakDays; }
+  const final = calibrateStreak(c, status.checkedIn);
+  if (final) { status.totalCredits = final.totalCredits; status.streakDays = final.streakDays; }
   return status;
 }
 
